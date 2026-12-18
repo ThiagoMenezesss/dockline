@@ -1,0 +1,25 @@
+version: 1
+
+app:
+  name: minha-api
+  image: ./               # Caminho do Dockerfile ou imagem pronta
+  port: 8000
+
+deploy:
+  strategy: blue-green    # Atualização sem downtime
+  replicas: 1
+  healthcheck:
+    path: /health
+    timeout_seconds: 10
+    retries: 3
+  rollback_on_fail: true
+
+routing:
+  domain: api.exemplo.com
+  tls: auto               # HTTPS automático
+
+env:
+  APP_ENV: production
+
+alerts:
+  webhook_url: ""         # Opcional: Discord ou Slack
