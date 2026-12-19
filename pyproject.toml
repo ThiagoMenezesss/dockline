@@ -13,6 +13,7 @@ dependencies = [
     "rich>=13.7.0",      # Formatação de saídas no terminal
     "pydantic>=2.7.0",   # Validação do app.yaml
     "pyyaml>=6.0.1",     # Leitura de arquivos YAML
+    "docker>=7.1.0",     # Comunicação com o Docker Engine
 ]
 
 # Dependências usadas apenas em desenvolvimento e testes

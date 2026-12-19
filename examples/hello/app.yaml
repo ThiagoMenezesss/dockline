@@ -1,0 +1,21 @@
+version: 1
+app:
+  name: hello-api
+  image: ./
+  port: 8000
+
+deploy:
+  strategy: blue-green
+  replicas: 1
+  healthcheck:
+    path: /health
+    timeout_seconds: 5
+    retries: 5
+  rollback_on_fail: true
+
+routing:
+  domain: localhost
+  tls: "off"
+
+env:
+  APP_ENV: production
