@@ -8,16 +8,25 @@ from rich.console import Console
 from rich.table import Table
 
 from dockline.config.schema import DocklineConfig, load_config
+from dockline.core.state import (
+    DeploymentRecord,
+    load_state,
+    now_iso,
+    save_state,
+)
 from dockline.runtime.docker import (
-    deploy_container,
+    container_is_running,
     get_client,
     prepare_image,
+    run_slot,
     stop_container,
     wait_for_healthcheck,
 )
 
 app = typer.Typer(no_args_is_help=True)
 console = Console()
+
+_CANDIDATE_PORT_OFFSET = 10000
 
 _TEMPLATE_APP_YAML = """version: 1
 app:
@@ -49,15 +58,70 @@ alerts:
 def _load_or_exit(path: Path) -> DocklineConfig:
     try:
         return load_config(path)
-    except (FileNotFoundError, TypeError, ValueError) as exc:
-        console.print(f"[red]Erro:[/red] {exc}")
-        raise typer.Exit(code=1) from exc
+    # ValidationError herda de ValueError no Pydantic v2, então vem antes
     except ValidationError as exc:
         console.print(f"[red]Configuração inválida em {path}:[/red]")
         for err in exc.errors():
             campo = ".".join(str(part) for part in err["loc"])
             console.print(f"  - [yellow]{campo}[/yellow]: {err['msg']}")
         raise typer.Exit(code=1) from exc
+    except (FileNotFoundError, TypeError, ValueError) as exc:
+        console.print(f"[red]Erro:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+
+def _deploy_and_switch(
+    config: DocklineConfig,
+    base_dir: Path,
+    image_tag: str,
+) -> DeploymentRecord:
+    client = get_client()
+    state = load_state(base_dir, config.app.name)
+    next_slot = state.next_slot()
+    container_name = f"{config.app.name}-{next_slot}"
+    candidate_name = f"{container_name}-check"
+    candidate_port = config.app.port + _CANDIDATE_PORT_OFFSET
+
+    # Valida a versão nova em porta temporária sem derrubar o container ativo
+    console.print(
+        f"[cyan]Testando[/cyan] {image_tag} em http://127.0.0.1:{candidate_port}"
+        f"{config.deploy.healthcheck.path}..."
+    )
+    run_slot(client, config, image_tag, candidate_name, candidate_port)
+    healthy = wait_for_healthcheck(config, host_port=candidate_port)
+    stop_container(client, candidate_name)
+
+    if not healthy:
+        console.print("[red]Healthcheck falhou.[/red]")
+        if state.active is not None:
+            console.print(
+                f"[yellow]Versão ativa ({state.active.container_name}) mantida no ar."
+                "[/yellow]"
+            )
+        raise typer.Exit(code=1)
+
+    if state.active is not None:
+        stop_container(client, state.active.container_name)
+    # Limpa container antigo sem sufixo de slot (legado da v0.2)
+    stop_container(client, config.app.name)
+
+    console.print(f"[cyan]Promovendo slot[/cyan] {next_slot} ({container_name})...")
+    run_slot(client, config, image_tag, container_name, config.app.port)
+    if not wait_for_healthcheck(config):
+        stop_container(client, container_name)
+        console.print("[red]Falha ao promover o novo container.[/red]")
+        raise typer.Exit(code=1)
+
+    record = DeploymentRecord(
+        slot=next_slot,
+        container_name=container_name,
+        image_tag=image_tag,
+        port=config.app.port,
+        deployed_at=now_iso(),
+    )
+    state.record_deploy(record)
+    save_state(base_dir, state)
+    return record
 
 
 @app.command()
@@ -108,34 +172,78 @@ def deploy(
     path: Annotated[Path, typer.Argument()] = Path("app.yaml"),
 ) -> None:
     config = _load_or_exit(path)
+    base_dir = path.resolve().parent
 
     try:
         client = get_client()
         console.print(f"[cyan]Preparando imagem[/cyan] ({config.app.image})...")
-        image_tag = prepare_image(client, config, path.resolve().parent)
-
-        console.print(f"[cyan]Subindo container[/cyan] {config.app.name}...")
-        container = deploy_container(client, config, image_tag)
+        image_tag = prepare_image(client, config, base_dir)
+        record = _deploy_and_switch(config, base_dir, image_tag)
     except DockerException as exc:
         console.print(f"[red]Erro no Docker:[/red] {exc}")
         raise typer.Exit(code=1) from exc
 
     console.print(
-        f"[cyan]Testando healthcheck[/cyan] "
-        f"http://127.0.0.1:{config.app.port}{config.deploy.healthcheck.path}..."
+        f"[green]Deploy concluído:[/green] {record.container_name} "
+        f"({record.image_tag}) em http://127.0.0.1:{record.port}"
     )
-    if wait_for_healthcheck(config):
-        console.print(
-            f"[green]Deploy concluído:[/green] {config.app.name} "
-            f"({container.short_id}) em http://127.0.0.1:{config.app.port}"
-        )
+
+
+@app.command()
+def rollback(
+    path: Annotated[Path, typer.Argument()] = Path("app.yaml"),
+) -> None:
+    config = _load_or_exit(path)
+    base_dir = path.resolve().parent
+    state = load_state(base_dir, config.app.name)
+    previous = state.previous_deploy()
+
+    if previous is None:
+        console.print("[yellow]Nenhuma versão anterior no histórico.[/yellow]")
+        raise typer.Exit(code=1)
+
+    try:
+        console.print(f"[cyan]Voltando para[/cyan] {previous.image_tag}...")
+        record = _deploy_and_switch(config, base_dir, previous.image_tag)
+    except DockerException as exc:
+        console.print(f"[red]Erro no Docker:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        f"[green]Rollback concluído:[/green] {record.container_name} "
+        f"({record.image_tag}) em http://127.0.0.1:{record.port}"
+    )
+
+
+@app.command()
+def status(
+    path: Annotated[Path, typer.Argument()] = Path("app.yaml"),
+) -> None:
+    config = _load_or_exit(path)
+    base_dir = path.resolve().parent
+    state = load_state(base_dir, config.app.name)
+
+    if state.active is None:
+        console.print(f"[yellow]Nenhum deploy registrado para {config.app.name}.[/yellow]")
         return
 
-    console.print("[red]Healthcheck falhou.[/red]")
-    if config.deploy.rollback_on_fail:
-        stop_container(client, config.app.name)
-        console.print("[yellow]Container removido (rollback automático).[/yellow]")
-    raise typer.Exit(code=1)
+    try:
+        running = container_is_running(get_client(), state.active.container_name)
+    except DockerException as exc:
+        console.print(f"[red]Erro no Docker:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    table = Table(title=f"Status: {config.app.name}")
+    table.add_column("Campo", style="cyan")
+    table.add_column("Valor", style="white")
+    table.add_row("Slot ativo", state.active.slot)
+    table.add_row("Container", state.active.container_name)
+    table.add_row("Estado", "[green]running[/green]" if running else "[red]parado[/red]")
+    table.add_row("Imagem", state.active.image_tag)
+    table.add_row("Porta", str(state.active.port))
+    table.add_row("Deploy em", state.active.deployed_at)
+    table.add_row("Histórico salvo", str(len(state.history)))
+    console.print(table)
 
 
 @app.command()
@@ -143,10 +251,15 @@ def down(
     path: Annotated[Path, typer.Argument()] = Path("app.yaml"),
 ) -> None:
     config = _load_or_exit(path)
+    base_dir = path.resolve().parent
+    state = load_state(base_dir, config.app.name)
 
     try:
         client = get_client()
-        removed = stop_container(client, config.app.name)
+        removed = False
+        if state.active is not None:
+            removed = stop_container(client, state.active.container_name)
+        removed = stop_container(client, config.app.name) or removed
     except DockerException as exc:
         console.print(f"[red]Erro no Docker:[/red] {exc}")
         raise typer.Exit(code=1) from exc

@@ -2,23 +2,27 @@
 
 Orquestrador self-hosted de deploys zero-downtime e observabilidade para aplicações containerizadas em servidores Linux.
 
-Status: em desenvolvimento ativo (v0.2 — validação declarativa, build e deploy local via Docker Engine).
+Status: em desenvolvimento ativo (v0.3 — validação declarativa, estado persistente, deploy local blue-green, status e rollback via Docker Engine).
 
-## O que já funciona (v0.2)
+## O que já funciona (v0.3)
+
 - Validação completa do arquivo declarativo app.yaml via Pydantic
 
-- Comandos CLI dockline init, dockline validate, dockline deploy e dockline down
+- Comandos CLI dockline init, dockline validate, dockline deploy, dockline status, dockline rollback e dockline down
 
-- Build de imagem local (ou pull de imagem pronta), subida de container com variáveis de ambiente e healthcheck HTTP
+- Build de imagem local com tags versionadas (ou pull de imagem pronta) e injeção de variáveis de ambiente
 
-- Remoção automática do container se o healthcheck falhar (rollback_on_fail: true)
+- Estado persistente local (.dockline/state.json) com histórico dos últimos deploys para rollback real
+
+- Estratégia blue-green local: testa o healthcheck HTTP da versão nova em porta temporária antes de trocar o container ativo
 
 - Suíte de testes automatizados (pytest) e lint (ruff) rodando via GitHub Actions
 
 ## Pré-requisitos
+
 - Python 3.11+
 
-- Docker Engine (necessário para os comandos deploy e down)
+- Docker Engine (necessário para os comandos deploy, status, rollback e down)
 
 ## Instalação local (desenvolvimento)
 ```bash
@@ -26,6 +30,7 @@ python -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 ```
+
 ## Uso rápido
 ```bash
 # Gera um app.yaml inicial na pasta atual
@@ -34,11 +39,16 @@ dockline init
 # Valida o arquivo e exibe um resumo da configuração
 dockline validate examples/app.yaml
 
-# Faz build, sobe o container de exemplo e valida o /health
+# Faz build, testa o /health e promove o slot (blue/green)
 dockline deploy examples/hello/app.yaml
 
-# Para e remove o container
+# Mostra slot ativo, container, estado, imagem e histórico
+dockline status examples/hello/app.yaml
 
+# Volta para a versão anterior registrada no histórico
+dockline rollback examples/hello/app.yaml
+
+# Para e remove o container ativo
 dockline down examples/hello/app.yaml
 ```
 ## Testes e qualidade
@@ -51,8 +61,8 @@ pytest -v
 
 - [x] v0.2 — Build e deploy de containers locais via Docker Engine
 
-- [ ] v0.3 — Deploy remoto via SSH, estratégia blue-green, health check e rollback automático
+- [x] v0.3 — Estado persistente, estratégia blue-green local, health check, status e rollback
 
-- [ ] v0.4 — Proxy reverso com TLS automático, gestão de secrets e alertas via webhook
+- [ ] v0.4 — Deploy remoto via SSH, proxy reverso com TLS automático, gestão de secrets e alertas via webhook
 
 - [ ] v1.0 — Agente coletor leve em Go (agent/) para métricas e streaming de logs
