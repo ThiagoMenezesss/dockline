@@ -14,6 +14,7 @@ from dockline.core.state import (
     now_iso,
     save_state,
 )
+from dockline.observability.alerts import send_alert
 from dockline.runtime.docker import (
     container_is_running,
     get_client,
@@ -82,6 +83,10 @@ def _load_secrets_or_exit(base_dir: Path) -> dict[str, str]:
         raise typer.Exit(code=1) from exc
 
 
+def _notify(config: DocklineConfig, message: str) -> None:
+    send_alert(config.alerts.webhook_url, message)
+
+
 def _deploy_and_switch(
     config: DocklineConfig,
     base_dir: Path,
@@ -109,6 +114,10 @@ def _deploy_and_switch(
 
     if not healthy:
         console.print("[red]Healthcheck falhou.[/red]")
+        _notify(
+            config,
+            f"[dockline] Falha no healthcheck de {config.app.name} ({image_tag}).",
+        )
         if state.active is not None:
             console.print(
                 f"[yellow]Versão ativa ({state.active.container_name}) mantida no ar."
@@ -126,6 +135,10 @@ def _deploy_and_switch(
     if not wait_for_healthcheck(runtime_config):
         stop_container(client, container_name)
         console.print("[red]Falha ao promover o novo container.[/red]")
+        _notify(
+            config,
+            f"[dockline] Falha ao promover {container_name} ({image_tag}).",
+        )
         raise typer.Exit(code=1)
 
     record = DeploymentRecord(
@@ -197,8 +210,13 @@ def deploy(
         record = _deploy_and_switch(config, base_dir, image_tag)
     except DockerException as exc:
         console.print(f"[red]Erro no Docker:[/red] {exc}")
+        _notify(config, f"[dockline] Erro no Docker em {config.app.name}: {exc}")
         raise typer.Exit(code=1) from exc
 
+    _notify(
+        config,
+        f"[dockline] Deploy concluído: {record.container_name} ({record.image_tag}).",
+    )
     console.print(
         f"[green]Deploy concluído:[/green] {record.container_name} "
         f"({record.image_tag}) em http://127.0.0.1:{record.port}"
@@ -223,8 +241,13 @@ def rollback(
         record = _deploy_and_switch(config, base_dir, previous.image_tag)
     except DockerException as exc:
         console.print(f"[red]Erro no Docker:[/red] {exc}")
+        _notify(config, f"[dockline] Erro no rollback de {config.app.name}: {exc}")
         raise typer.Exit(code=1) from exc
 
+    _notify(
+        config,
+        f"[dockline] Rollback concluído: {record.container_name} ({record.image_tag}).",
+    )
     console.print(
         f"[green]Rollback concluído:[/green] {record.container_name} "
         f"({record.image_tag}) em http://127.0.0.1:{record.port}"
