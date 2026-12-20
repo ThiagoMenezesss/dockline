@@ -22,8 +22,12 @@ from dockline.runtime.docker import (
     stop_container,
     wait_for_healthcheck,
 )
+from dockline.secrets.vault import delete_secret, load_secrets, set_secret
 
 app = typer.Typer(no_args_is_help=True)
+secret_app = typer.Typer(no_args_is_help=True)
+app.add_typer(secret_app, name="secret")
+
 console = Console()
 
 _CANDIDATE_PORT_OFFSET = 10000
@@ -70,6 +74,14 @@ def _load_or_exit(path: Path) -> DocklineConfig:
         raise typer.Exit(code=1) from exc
 
 
+def _load_secrets_or_exit(base_dir: Path) -> dict[str, str]:
+    try:
+        return load_secrets(base_dir)
+    except (FileNotFoundError, TypeError, ValueError) as exc:
+        console.print(f"[red]Erro no cofre de segredos:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+
 def _deploy_and_switch(
     config: DocklineConfig,
     base_dir: Path,
@@ -77,6 +89,10 @@ def _deploy_and_switch(
 ) -> DeploymentRecord:
     client = get_client()
     state = load_state(base_dir, config.app.name)
+    secrets = _load_secrets_or_exit(base_dir)
+    # Injeta segredos apenas em memória durante o deploy; não grava no app.yaml
+    runtime_config = config.model_copy(update={"env": {**config.env, **secrets}})
+
     next_slot = state.next_slot()
     container_name = f"{config.app.name}-{next_slot}"
     candidate_name = f"{container_name}-check"
@@ -87,8 +103,8 @@ def _deploy_and_switch(
         f"[cyan]Testando[/cyan] {image_tag} em http://127.0.0.1:{candidate_port}"
         f"{config.deploy.healthcheck.path}..."
     )
-    run_slot(client, config, image_tag, candidate_name, candidate_port)
-    healthy = wait_for_healthcheck(config, host_port=candidate_port)
+    run_slot(client, runtime_config, image_tag, candidate_name, candidate_port)
+    healthy = wait_for_healthcheck(runtime_config, host_port=candidate_port)
     stop_container(client, candidate_name)
 
     if not healthy:
@@ -106,8 +122,8 @@ def _deploy_and_switch(
     stop_container(client, config.app.name)
 
     console.print(f"[cyan]Promovendo slot[/cyan] {next_slot} ({container_name})...")
-    run_slot(client, config, image_tag, container_name, config.app.port)
-    if not wait_for_healthcheck(config):
+    run_slot(client, runtime_config, image_tag, container_name, config.app.port)
+    if not wait_for_healthcheck(runtime_config):
         stop_container(client, container_name)
         console.print("[red]Falha ao promover o novo container.[/red]")
         raise typer.Exit(code=1)
@@ -268,3 +284,55 @@ def down(
         console.print(f"[green]Parado e removido:[/green] {config.app.name}")
     else:
         console.print(f"[yellow]Nenhum container ativo:[/yellow] {config.app.name}")
+
+
+@secret_app.command("set")
+def secret_set(
+    name: Annotated[str, typer.Argument()],
+    value: Annotated[str | None, typer.Argument()] = None,
+    path: Annotated[Path, typer.Option("--file", "-f")] = Path("app.yaml"),
+) -> None:
+    config_path = path.resolve()
+    secret_value = value
+    if secret_value is None:
+        # hide_input evita que senhas fiquem no histórico do terminal
+        secret_value = typer.prompt(f"Valor para {name}", hide_input=True)
+
+    try:
+        set_secret(config_path.parent, name, secret_value)
+    except (FileNotFoundError, TypeError, ValueError) as exc:
+        console.print(f"[red]Erro:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(f"[green]Segredo salvo (criptografado):[/green] {name}")
+
+
+@secret_app.command("list")
+def secret_list(
+    path: Annotated[Path, typer.Option("--file", "-f")] = Path("app.yaml"),
+) -> None:
+    secrets = _load_secrets_or_exit(path.resolve().parent)
+    if not secrets:
+        console.print("[yellow]Nenhum segredo salvo.[/yellow]")
+        return
+
+    console.print("[cyan]Segredos salvos (valores ocultos):[/cyan]")
+    for key in sorted(secrets):
+        console.print(f"  - {key}")
+
+
+@secret_app.command("rm")
+def secret_rm(
+    name: Annotated[str, typer.Argument()],
+    path: Annotated[Path, typer.Option("--file", "-f")] = Path("app.yaml"),
+) -> None:
+    try:
+        removed = delete_secret(path.resolve().parent, name)
+    except (FileNotFoundError, TypeError, ValueError) as exc:
+        console.print(f"[red]Erro:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if removed:
+        console.print(f"[green]Segredo removido:[/green] {name}")
+    else:
+        console.print(f"[yellow]Segredo não encontrado:[/yellow] {name}")

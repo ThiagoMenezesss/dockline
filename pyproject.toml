@@ -9,18 +9,19 @@ name = "dockline"
 version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = [
-    "typer>=0.12.0",     # Construção da CLI
-    "rich>=13.7.0",      # Formatação de saídas no terminal
-    "pydantic>=2.7.0",   # Validação do app.yaml
-    "pyyaml>=6.0.1",     # Leitura de arquivos YAML
-    "docker>=7.1.0",     # Comunicação com o Docker Engine
+    "typer>=0.12.0",        # Construção da CLI
+    "rich>=13.7.0",         # Formatação de saídas no terminal
+    "pydantic>=2.7.0",      # Validação do app.yaml
+    "pyyaml>=6.0.1",        # Leitura de arquivos YAML
+    "docker>=7.1.0",        # Comunicação com o Docker Engine
+    "cryptography>=42.0.0", # Criptografia de segredos (vault)
 ]
 
 # Dependências usadas apenas em desenvolvimento e testes
 [project.optional-dependencies]
 dev = [
-    "pytest>=8.0.0",     # Testes automatizados
-    "ruff>=0.5.0",       # Linter e verificação de estilo
+    "pytest>=8.0.0",        # Testes automatizados
+    "ruff>=0.5.0",          # Linter e verificação de estilo
 ]
 
 # Registra o comando `dockline` no terminal após a instalação
