@@ -2,9 +2,9 @@
 
 Orquestrador self-hosted de deploys zero-downtime e observabilidade para aplicações containerizadas em servidores Linux.
 
-Status: em desenvolvimento ativo (v0.5 — validação declarativa, estado persistente, deploy local blue-green, status, rollback, cofre de segredos, alertas via webhook, gerador de Caddyfile e executor remoto via SSH).
+Status: v1.0 — validação declarativa, estado persistente, deploy local blue-green, rollback, cofre de segredos, alertas via webhook, gerador de Caddyfile, executor remoto via SSH e agente coletor em Go.
 
-## O que já funciona (v0.5)
+## O que já funciona (v1.0)
 - Validação completa do arquivo declarativo app.yaml via Pydantic
 
 - Comandos CLI dockline init, dockline validate, dockline deploy, dockline status, dockline rollback e dockline down
@@ -23,7 +23,9 @@ Status: em desenvolvimento ativo (v0.5 — validação declarativa, estado persi
 
 - Executor remoto via OpenSSH nativo com BatchMode e proteção de argumentos (shlex.quote)
 
-- Suíte de testes automatizados (pytest) e lint (ruff) rodando via GitHub Actions
+- Agente coletor leve em Go (agent/) usando apenas standard library, expondo GET /health e GET /metrics (CPU/load, RAM e uptime lidos de /proc)
+
+- CI multi-linguagem no GitHub Actions validando Python (ruff + pytest) e Go (go vet + go build)
 
 ## Pré-requisitos
 - Python 3.11+
@@ -31,6 +33,8 @@ Status: em desenvolvimento ativo (v0.5 — validação declarativa, estado persi
 - Docker Engine (necessário para os comandos deploy, status, rollback e down)
 
 - OpenSSH (para execução remota em servidores Linux)
+
+- Go 1.26+ (apenas para compilar e rodar o agente em agent/)
 
 ## Instalação local (desenvolvimento)
 ```bash
@@ -62,21 +66,19 @@ dockline secret rm DB_PASSWORD -f examples/hello/app.yaml
 
 # Para e remove o container ativo
 dockline down examples/hello/app.yaml
+
+# Agente em Go (métricas do servidor)
+cd agent
+go build -o dockline-agent .
+./dockline-agent
+
+# Em outro terminal:
+curl http://127.0.0.1:9100/health
+curl http://127.0.0.1:9100/metrics
 ```
 ## Testes e qualidade
 ```bash
 ruff check .
 pytest -v
+cd agent && go vet ./... && go build ./...
 ```
-## Roadmap
-- [x] v0.1 — Schema e validação do app.yaml, CLI (init/validate), testes e CI
-
-- [x] v0.2 — Build e deploy de containers locais via Docker Engine
-
-- [x] v0.3 — Estado persistente, estratégia blue-green local, health check, status e rollback
-
-- [x] v0.4 — Cofre de segredos criptografados (Fernet) e comandos dockline secret
-
-- [x] v0.5 — Alertas via webhook, proxy reverso com TLS automático e executor remoto via SSH
-
-- [ ] v1.0 — Agente coletor leve em Go (agent/) para métricas e streaming de logs
