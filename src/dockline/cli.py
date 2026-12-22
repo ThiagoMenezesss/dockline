@@ -7,31 +7,29 @@ from pydantic import ValidationError
 from rich.console import Console
 from rich.table import Table
 
-from dockline.config.schema import DocklineConfig, load_config
-from dockline.core.state import (
-    DeploymentRecord,
-    load_state,
-    now_iso,
-    save_state,
+from dockline import __version__
+from dockline.config.schema import DocklineConfig
+from dockline.core.registry import list_apps
+from dockline.core.service import (
+    DeployError,
+    add_secret,
+    deploy_app,
+    down_app,
+    fetch_container_logs,
+    get_status,
+    list_secret_names,
+    load_app_config,
+    prune_old_images,
+    remove_secret,
+    rollback_app,
+    stream_container_logs,
 )
-from dockline.observability.alerts import send_alert
-from dockline.runtime.docker import (
-    container_is_running,
-    get_client,
-    prepare_image,
-    run_slot,
-    stop_container,
-    wait_for_healthcheck,
-)
-from dockline.secrets.vault import delete_secret, load_secrets, set_secret
 
 app = typer.Typer(no_args_is_help=True)
 secret_app = typer.Typer(no_args_is_help=True)
 app.add_typer(secret_app, name="secret")
 
 console = Console()
-
-_CANDIDATE_PORT_OFFSET = 10000
 
 _TEMPLATE_APP_YAML = """version: 1
 app:
@@ -60,97 +58,48 @@ alerts:
 """
 
 
+def _version_callback(value: bool) -> None:
+    if value:
+        typer.echo(f"dockline {__version__}")
+        raise typer.Exit()
+
+
+@app.callback()
+def main(
+    version: Annotated[
+        bool,
+        typer.Option(
+            "--version",
+            callback=_version_callback,
+            is_eager=True,
+            help="Exibe a versão do dockline e encerra.",
+        ),
+    ] = False,
+) -> None:
+    pass
+
+
+def _print_validation_error(path: Path, exc: ValidationError) -> None:
+    console.print(f"[red]Configuração inválida em {path}:[/red]")
+    for err in exc.errors():
+        campo = ".".join(str(part) for part in err["loc"])
+        console.print(f"  - [yellow]{campo}[/yellow]: {err['msg']}")
+
+
 def _load_or_exit(path: Path) -> DocklineConfig:
     try:
-        return load_config(path)
+        return load_app_config(path)
     # ValidationError herda de ValueError no Pydantic v2, então vem antes
     except ValidationError as exc:
-        console.print(f"[red]Configuração inválida em {path}:[/red]")
-        for err in exc.errors():
-            campo = ".".join(str(part) for part in err["loc"])
-            console.print(f"  - [yellow]{campo}[/yellow]: {err['msg']}")
+        _print_validation_error(path, exc)
         raise typer.Exit(code=1) from exc
     except (FileNotFoundError, TypeError, ValueError) as exc:
         console.print(f"[red]Erro:[/red] {exc}")
         raise typer.Exit(code=1) from exc
 
 
-def _load_secrets_or_exit(base_dir: Path) -> dict[str, str]:
-    try:
-        return load_secrets(base_dir)
-    except (FileNotFoundError, TypeError, ValueError) as exc:
-        console.print(f"[red]Erro no cofre de segredos:[/red] {exc}")
-        raise typer.Exit(code=1) from exc
-
-
-def _notify(config: DocklineConfig, message: str) -> None:
-    send_alert(config.alerts.webhook_url, message)
-
-
-def _deploy_and_switch(
-    config: DocklineConfig,
-    base_dir: Path,
-    image_tag: str,
-) -> DeploymentRecord:
-    client = get_client()
-    state = load_state(base_dir, config.app.name)
-    secrets = _load_secrets_or_exit(base_dir)
-    # Injeta segredos apenas em memória durante o deploy; não grava no app.yaml
-    runtime_config = config.model_copy(update={"env": {**config.env, **secrets}})
-
-    next_slot = state.next_slot()
-    container_name = f"{config.app.name}-{next_slot}"
-    candidate_name = f"{container_name}-check"
-    candidate_port = config.app.port + _CANDIDATE_PORT_OFFSET
-
-    # Valida a versão nova em porta temporária sem derrubar o container ativo
-    console.print(
-        f"[cyan]Testando[/cyan] {image_tag} em http://127.0.0.1:{candidate_port}"
-        f"{config.deploy.healthcheck.path}..."
-    )
-    run_slot(client, runtime_config, image_tag, candidate_name, candidate_port)
-    healthy = wait_for_healthcheck(runtime_config, host_port=candidate_port)
-    stop_container(client, candidate_name)
-
-    if not healthy:
-        console.print("[red]Healthcheck falhou.[/red]")
-        _notify(
-            config,
-            f"[dockline] Falha no healthcheck de {config.app.name} ({image_tag}).",
-        )
-        if state.active is not None:
-            console.print(
-                f"[yellow]Versão ativa ({state.active.container_name}) mantida no ar."
-                "[/yellow]"
-            )
-        raise typer.Exit(code=1)
-
-    if state.active is not None:
-        stop_container(client, state.active.container_name)
-    # Limpa container antigo sem sufixo de slot (legado da v0.2)
-    stop_container(client, config.app.name)
-
-    console.print(f"[cyan]Promovendo slot[/cyan] {next_slot} ({container_name})...")
-    run_slot(client, runtime_config, image_tag, container_name, config.app.port)
-    if not wait_for_healthcheck(runtime_config):
-        stop_container(client, container_name)
-        console.print("[red]Falha ao promover o novo container.[/red]")
-        _notify(
-            config,
-            f"[dockline] Falha ao promover {container_name} ({image_tag}).",
-        )
-        raise typer.Exit(code=1)
-
-    record = DeploymentRecord(
-        slot=next_slot,
-        container_name=container_name,
-        image_tag=image_tag,
-        port=config.app.port,
-        deployed_at=now_iso(),
-    )
-    state.record_deploy(record)
-    save_state(base_dir, state)
-    return record
+def _print_progress(message: str) -> None:
+    console.print(f"[cyan]{message}[/cyan]")
 
 
 @app.command()
@@ -200,23 +149,21 @@ def validate(
 def deploy(
     path: Annotated[Path, typer.Argument()] = Path("app.yaml"),
 ) -> None:
-    config = _load_or_exit(path)
-    base_dir = path.resolve().parent
-
     try:
-        client = get_client()
-        console.print(f"[cyan]Preparando imagem[/cyan] ({config.app.image})...")
-        image_tag = prepare_image(client, config, base_dir)
-        record = _deploy_and_switch(config, base_dir, image_tag)
+        record = deploy_app(path, on_progress=_print_progress)
+    except ValidationError as exc:
+        _print_validation_error(path, exc)
+        raise typer.Exit(code=1) from exc
+    except (FileNotFoundError, TypeError, ValueError) as exc:
+        console.print(f"[red]Erro:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+    except DeployError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
     except DockerException as exc:
         console.print(f"[red]Erro no Docker:[/red] {exc}")
-        _notify(config, f"[dockline] Erro no Docker em {config.app.name}: {exc}")
         raise typer.Exit(code=1) from exc
 
-    _notify(
-        config,
-        f"[dockline] Deploy concluído: {record.container_name} ({record.image_tag}).",
-    )
     console.print(
         f"[green]Deploy concluído:[/green] {record.container_name} "
         f"({record.image_tag}) em http://127.0.0.1:{record.port}"
@@ -227,27 +174,21 @@ def deploy(
 def rollback(
     path: Annotated[Path, typer.Argument()] = Path("app.yaml"),
 ) -> None:
-    config = _load_or_exit(path)
-    base_dir = path.resolve().parent
-    state = load_state(base_dir, config.app.name)
-    previous = state.previous_deploy()
-
-    if previous is None:
-        console.print("[yellow]Nenhuma versão anterior no histórico.[/yellow]")
-        raise typer.Exit(code=1)
-
     try:
-        console.print(f"[cyan]Voltando para[/cyan] {previous.image_tag}...")
-        record = _deploy_and_switch(config, base_dir, previous.image_tag)
+        record = rollback_app(path, on_progress=_print_progress)
+    except ValidationError as exc:
+        _print_validation_error(path, exc)
+        raise typer.Exit(code=1) from exc
+    except (FileNotFoundError, TypeError, ValueError) as exc:
+        console.print(f"[red]Erro:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+    except DeployError as exc:
+        console.print(f"[yellow]{exc}[/yellow]")
+        raise typer.Exit(code=1) from exc
     except DockerException as exc:
         console.print(f"[red]Erro no Docker:[/red] {exc}")
-        _notify(config, f"[dockline] Erro no rollback de {config.app.name}: {exc}")
         raise typer.Exit(code=1) from exc
 
-    _notify(
-        config,
-        f"[dockline] Rollback concluído: {record.container_name} ({record.image_tag}).",
-    )
     console.print(
         f"[green]Rollback concluído:[/green] {record.container_name} "
         f"({record.image_tag}) em http://127.0.0.1:{record.port}"
@@ -258,30 +199,38 @@ def rollback(
 def status(
     path: Annotated[Path, typer.Argument()] = Path("app.yaml"),
 ) -> None:
-    config = _load_or_exit(path)
-    base_dir = path.resolve().parent
-    state = load_state(base_dir, config.app.name)
-
-    if state.active is None:
-        console.print(f"[yellow]Nenhum deploy registrado para {config.app.name}.[/yellow]")
-        return
-
     try:
-        running = container_is_running(get_client(), state.active.container_name)
-    except DockerException as exc:
-        console.print(f"[red]Erro no Docker:[/red] {exc}")
+        info = get_status(path)
+    except ValidationError as exc:
+        _print_validation_error(path, exc)
+        raise typer.Exit(code=1) from exc
+    except (FileNotFoundError, TypeError, ValueError) as exc:
+        console.print(f"[red]Erro:[/red] {exc}")
         raise typer.Exit(code=1) from exc
 
-    table = Table(title=f"Status: {config.app.name}")
+    if info.state.active is None:
+        console.print(
+            f"[yellow]Nenhum deploy registrado para {info.config.app.name}.[/yellow]"
+        )
+        return
+
+    if info.docker_error is not None:
+        console.print(f"[red]Erro no Docker:[/red] {info.docker_error}")
+        raise typer.Exit(code=1)
+
+    active = info.state.active
+    table = Table(title=f"Status: {info.config.app.name}")
     table.add_column("Campo", style="cyan")
     table.add_column("Valor", style="white")
-    table.add_row("Slot ativo", state.active.slot)
-    table.add_row("Container", state.active.container_name)
-    table.add_row("Estado", "[green]running[/green]" if running else "[red]parado[/red]")
-    table.add_row("Imagem", state.active.image_tag)
-    table.add_row("Porta", str(state.active.port))
-    table.add_row("Deploy em", state.active.deployed_at)
-    table.add_row("Histórico salvo", str(len(state.history)))
+    table.add_row("Slot ativo", active.slot)
+    table.add_row("Container", active.container_name)
+    table.add_row(
+        "Estado", "[green]running[/green]" if info.running else "[red]parado[/red]"
+    )
+    table.add_row("Imagem", active.image_tag)
+    table.add_row("Porta", str(active.port))
+    table.add_row("Deploy em", active.deployed_at)
+    table.add_row("Histórico salvo", str(len(info.state.history)))
     console.print(table)
 
 
@@ -289,24 +238,129 @@ def status(
 def down(
     path: Annotated[Path, typer.Argument()] = Path("app.yaml"),
 ) -> None:
-    config = _load_or_exit(path)
-    base_dir = path.resolve().parent
-    state = load_state(base_dir, config.app.name)
-
     try:
-        client = get_client()
-        removed = False
-        if state.active is not None:
-            removed = stop_container(client, state.active.container_name)
-        removed = stop_container(client, config.app.name) or removed
+        app_name, removed = down_app(path)
+    except ValidationError as exc:
+        _print_validation_error(path, exc)
+        raise typer.Exit(code=1) from exc
+    except (FileNotFoundError, TypeError, ValueError) as exc:
+        console.print(f"[red]Erro:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
     except DockerException as exc:
         console.print(f"[red]Erro no Docker:[/red] {exc}")
         raise typer.Exit(code=1) from exc
 
     if removed:
-        console.print(f"[green]Parado e removido:[/green] {config.app.name}")
+        console.print(f"[green]Parado e removido:[/green] {app_name}")
     else:
-        console.print(f"[yellow]Nenhum container ativo:[/yellow] {config.app.name}")
+        console.print(f"[yellow]Nenhum container ativo:[/yellow] {app_name}")
+
+
+@app.command()
+def logs(
+    path: Annotated[Path, typer.Argument()] = Path("app.yaml"),
+    tail: Annotated[int, typer.Option("--tail", min=1)] = 100,
+    follow: Annotated[bool, typer.Option("--follow", "-f")] = False,
+) -> None:
+    if follow:
+        try:
+            for line in stream_container_logs(path, tail=tail):
+                console.print(line, markup=False)
+        except KeyboardInterrupt:
+            return
+        except ValidationError as exc:
+            _print_validation_error(path, exc)
+            raise typer.Exit(code=1) from exc
+        except (FileNotFoundError, TypeError, ValueError) as exc:
+            console.print(f"[red]Erro:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
+        return
+
+    try:
+        result = fetch_container_logs(path, tail=tail)
+    except ValidationError as exc:
+        _print_validation_error(path, exc)
+        raise typer.Exit(code=1) from exc
+    except (FileNotFoundError, TypeError, ValueError) as exc:
+        console.print(f"[red]Erro:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if result.error is not None:
+        console.print(f"[yellow]{result.error}[/yellow]")
+        raise typer.Exit(code=1)
+
+    for line in result.lines:
+        console.print(line, markup=False)
+
+
+@app.command()
+def prune(
+    path: Annotated[Path, typer.Argument()] = Path("app.yaml"),
+    keep: Annotated[int, typer.Option("--keep", min=0)] = 3,
+) -> None:
+    try:
+        result = prune_old_images(path, keep=keep)
+    except ValidationError as exc:
+        _print_validation_error(path, exc)
+        raise typer.Exit(code=1) from exc
+    except (FileNotFoundError, TypeError, ValueError) as exc:
+        console.print(f"[red]Erro:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if result.removed:
+        console.print(
+            f"[green]Imagens removidas ({len(result.removed)}):[/green]"
+        )
+        for tag in result.removed:
+            console.print(f"  - {tag}")
+    else:
+        console.print("[yellow]Nenhuma imagem antiga para remover.[/yellow]")
+
+    for warning in result.warnings:
+        console.print(f"[yellow]Aviso:[/yellow] {warning}")
+
+
+def _resolve_initial_app(path: Path | None) -> Path | None:
+    if path is not None:
+        return path
+    registered = list_apps()
+    return registered[0] if registered else None
+
+
+@app.command()
+def tui(
+    path: Annotated[Path | None, typer.Argument()] = None,
+) -> None:
+    try:
+        import textual  # noqa: F401
+    except ImportError as exc:
+        console.print(
+            "[yellow]Interface TUI requer o extra opcional 'tui'.[/yellow]"
+        )
+        console.print('Instale com: pip install -e ".[tui]"', markup=False)
+        raise typer.Exit(code=1) from exc
+
+    from dockline.tui.app import run_tui
+
+    run_tui(_resolve_initial_app(path))
+
+
+@app.command()
+def desktop(
+    path: Annotated[Path | None, typer.Argument()] = None,
+) -> None:
+    try:
+        import customtkinter  # noqa: F401
+    except ImportError as exc:
+        console.print(
+            "[yellow]Interface Desktop requer o extra opcional 'desktop'.[/yellow]"
+        )
+        console.print('Instale com: pip install -e ".[desktop]"', markup=False)
+        raise typer.Exit(code=1) from exc
+
+    from dockline.desktop.app import run_desktop
+
+    run_desktop(_resolve_initial_app(path))
 
 
 @secret_app.command("set")
@@ -315,14 +369,13 @@ def secret_set(
     value: Annotated[str | None, typer.Argument()] = None,
     path: Annotated[Path, typer.Option("--file", "-f")] = Path("app.yaml"),
 ) -> None:
-    config_path = path.resolve()
     secret_value = value
     if secret_value is None:
         # hide_input evita que senhas fiquem no histórico do terminal
         secret_value = typer.prompt(f"Valor para {name}", hide_input=True)
 
     try:
-        set_secret(config_path.parent, name, secret_value)
+        add_secret(path, name, secret_value)
     except (FileNotFoundError, TypeError, ValueError) as exc:
         console.print(f"[red]Erro:[/red] {exc}")
         raise typer.Exit(code=1) from exc
@@ -334,13 +387,18 @@ def secret_set(
 def secret_list(
     path: Annotated[Path, typer.Option("--file", "-f")] = Path("app.yaml"),
 ) -> None:
-    secrets = _load_secrets_or_exit(path.resolve().parent)
-    if not secrets:
+    try:
+        names = list_secret_names(path)
+    except (FileNotFoundError, TypeError, ValueError) as exc:
+        console.print(f"[red]Erro no cofre de segredos:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if not names:
         console.print("[yellow]Nenhum segredo salvo.[/yellow]")
         return
 
     console.print("[cyan]Segredos salvos (valores ocultos):[/cyan]")
-    for key in sorted(secrets):
+    for key in names:
         console.print(f"  - {key}")
 
 
@@ -350,7 +408,7 @@ def secret_rm(
     path: Annotated[Path, typer.Option("--file", "-f")] = Path("app.yaml"),
 ) -> None:
     try:
-        removed = delete_secret(path.resolve().parent, name)
+        removed = remove_secret(path, name)
     except (FileNotFoundError, TypeError, ValueError) as exc:
         console.print(f"[red]Erro:[/red] {exc}")
         raise typer.Exit(code=1) from exc

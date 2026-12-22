@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 # Identificação mínima e dependências de execução
 [project]
 name = "dockline"
-version = "0.1.0"
+version = "1.2.0"
 requires-python = ">=3.11"
 dependencies = [
     "typer>=0.12.0",        # Construção da CLI
@@ -17,8 +17,14 @@ dependencies = [
     "cryptography>=42.0.0", # Criptografia de segredos (vault)
 ]
 
-# Dependências usadas apenas em desenvolvimento e testes
+# Dependências opcionais para interfaces e desenvolvimento
 [project.optional-dependencies]
+tui = [
+    "textual>=0.80.0",      # Interface de terminal (TUI)
+]
+desktop = [
+    "customtkinter>=5.2.0", # Interface desktop nativa
+]
 dev = [
     "pytest>=8.0.0",        # Testes automatizados
     "ruff>=0.5.0",          # Linter e verificação de estilo
