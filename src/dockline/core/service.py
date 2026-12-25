@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import shlex
+import shutil
+import subprocess
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
@@ -19,7 +22,7 @@ from dockline.core.state import (
     save_state,
 )
 from dockline.observability.alerts import send_alert
-from dockline.proxy.caddy import render_caddyfile
+from dockline.proxy.caddy import render_caddyfile, write_caddyfile
 from dockline.runtime.docker import (
     container_is_running,
     get_client,
@@ -28,6 +31,7 @@ from dockline.runtime.docker import (
     stop_container,
     wait_for_healthcheck,
 )
+from dockline.runtime.ssh import SSHTarget, build_remote_deploy_command, run_remote
 from dockline.secrets.vault import delete_secret, load_secrets, set_secret
 
 CANDIDATE_PORT_OFFSET = 10000
@@ -85,6 +89,22 @@ class ContainerStats:
 class PruneResult:
     removed: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class CaddyReloadResult:
+    ok: bool
+    available: bool
+    message: str
+
+
+@dataclass(slots=True)
+class RemoteDeployResult:
+    target: str
+    image_tag: str
+    container_name: str
+    port: int
+    output: str = ""
 
 
 def _emit(on_progress: ProgressCallback | None, message: str) -> None:
@@ -273,6 +293,136 @@ def preview_caddyfile(path: Path) -> str:
     state = load_state(base_dir, config.app.name)
     upstream_port = state.active.port if state.active is not None else config.app.port
     return render_caddyfile(config, upstream_port=upstream_port)
+
+
+def write_app_caddyfile(
+    path: Path,
+    output_path: Path | None = None,
+    upstream_port: int | None = None,
+) -> Path:
+    config = load_config(path)
+    base_dir = path.resolve().parent
+    state = load_state(base_dir, config.app.name)
+    port = (
+        upstream_port
+        if upstream_port is not None
+        else (state.active.port if state.active is not None else config.app.port)
+    )
+    target_path = (
+        output_path if output_path is not None else base_dir / ".dockline" / "Caddyfile"
+    )
+    return write_caddyfile(config, target_path, upstream_port=port)
+
+
+def reload_caddy(caddyfile_path: Path, timeout: float = 15.0) -> CaddyReloadResult:
+    caddy_bin = shutil.which("caddy")
+    if caddy_bin is None:
+        return CaddyReloadResult(
+            ok=False,
+            available=False,
+            message="Binário 'caddy' não encontrado no PATH; reload ignorado.",
+        )
+
+    try:
+        proc = subprocess.run(
+            [caddy_bin, "reload", "--config", str(caddyfile_path)],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return CaddyReloadResult(
+            ok=False,
+            available=True,
+            message=f"Timeout ao recarregar Caddy ({timeout:.0f}s).",
+        )
+    except OSError as exc:
+        return CaddyReloadResult(
+            ok=False,
+            available=True,
+            message=f"Falha ao executar Caddy: {exc}",
+        )
+
+    if proc.returncode == 0:
+        return CaddyReloadResult(
+            ok=True,
+            available=True,
+            message=f"Caddy recarregado com {caddyfile_path}.",
+        )
+
+    detail = (proc.stderr or proc.stdout).strip() or f"código de saída {proc.returncode}"
+    return CaddyReloadResult(
+        ok=False,
+        available=True,
+        message=f"Falha ao recarregar Caddy: {detail}",
+    )
+
+
+def _parse_ssh_target(target_spec: str, ssh_port: int = 22) -> SSHTarget:
+    if not 1 <= ssh_port <= 65535:
+        raise DeployError(f"Porta SSH inválida: {ssh_port} (use 1-65535).")
+
+    spec = target_spec.strip()
+    if not spec or any(ch.isspace() for ch in spec):
+        raise DeployError("Destino SSH inválido. Use usuario@host ou host.")
+
+    if "@" in spec:
+        parts = spec.split("@")
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            raise DeployError("Destino SSH inválido. Use usuario@host ou host.")
+        user, host = parts
+    else:
+        user, host = "root", spec
+
+    return SSHTarget(host=host, user=user, port=ssh_port)
+
+
+def deploy_remote(
+    path: Path,
+    target_spec: str,
+    ssh_port: int = 22,
+    remote_dir: str | None = None,
+    on_progress: ProgressCallback | None = None,
+) -> RemoteDeployResult:
+    target = _parse_ssh_target(target_spec, ssh_port=ssh_port)
+    config = load_config(path)
+
+    remote_cmd = build_remote_deploy_command(
+        image_tag=config.app.image,
+        container_name=config.app.name,
+        host_port=config.app.port,
+        app_port=config.app.port,
+    )
+    if remote_dir is not None and remote_dir.strip():
+        remote_cmd = f"cd {shlex.quote(remote_dir.strip())} && {remote_cmd}"
+
+    destination = target.destination()
+    _emit(on_progress, f"Conectando via SSH em {destination}:{target.port}...")
+    _emit(on_progress, f"Executando deploy remoto de {config.app.image}...")
+
+    try:
+        proc = run_remote(target, remote_cmd, check=True)
+    except FileNotFoundError as exc:
+        raise DeployError("Cliente 'ssh' não encontrado no sistema.") from exc
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or exc.stdout or "").strip()
+        msg = f"Falha no deploy SSH em {destination}:{target.port}"
+        if detail:
+            msg += f": {detail}"
+        raise DeployError(msg) from exc
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise DeployError(
+            f"Erro de conexão SSH com {destination}:{target.port}: {exc}"
+        ) from exc
+
+    return RemoteDeployResult(
+        target=f"{destination}:{target.port}",
+        image_tag=config.app.image,
+        container_name=config.app.name,
+        port=config.app.port,
+        output=(proc.stdout or "").strip(),
+    )
 
 
 def fetch_agent_metrics(

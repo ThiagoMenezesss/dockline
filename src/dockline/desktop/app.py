@@ -14,6 +14,7 @@ from dockline.core.service import (
     DeployError,
     add_secret,
     deploy_app,
+    deploy_remote,
     down_app,
     fetch_agent_metrics,
     fetch_container_logs,
@@ -22,9 +23,11 @@ from dockline.core.service import (
     list_secret_names,
     preview_caddyfile,
     prune_old_images,
+    reload_caddy,
     remove_secret,
     rollback_app,
     stream_container_logs,
+    write_app_caddyfile,
 )
 
 
@@ -209,6 +212,29 @@ class DocklineDesktop(ctk.CTk):
         )
         self.btn_prune.pack(side="left", padx=8, pady=10)
 
+        ssh_frame = ctk.CTkFrame(parent)
+        ssh_frame.pack(fill="x", padx=10, pady=(0, 8))
+        ctk.CTkLabel(ssh_frame, text="Deploy remoto (SSH):").pack(
+            side="left", padx=(10, 6), pady=8
+        )
+        self.ssh_target_entry = ctk.CTkEntry(
+            ssh_frame, placeholder_text="usuario@servidor (ex.: ubuntu@192.168.1.10)"
+        )
+        self.ssh_target_entry.pack(
+            side="left", fill="x", expand=True, padx=6, pady=8
+        )
+        self.ssh_port_entry = ctk.CTkEntry(
+            ssh_frame, placeholder_text="Porta (22)", width=95
+        )
+        self.ssh_port_entry.pack(side="left", padx=6, pady=8)
+        self.btn_deploy_ssh = ctk.CTkButton(
+            ssh_frame,
+            text="Deploy SSH",
+            width=120,
+            command=self.start_deploy_ssh,
+        )
+        self.btn_deploy_ssh.pack(side="left", padx=(6, 10), pady=8)
+
         self.actions_log = ctk.CTkTextbox(parent, font=ctk.CTkFont(family="monospace"))
         self.actions_log.pack(fill="both", expand=True, padx=10, pady=(0, 10))
         self.actions_log.configure(state="disabled")
@@ -292,9 +318,28 @@ class DocklineDesktop(ctk.CTk):
     def _build_caddy_tab(self, parent: ctk.CTkFrame) -> None:
         bar = ctk.CTkFrame(parent)
         bar.pack(fill="x", padx=10, pady=(10, 6))
+        ctk.CTkButton(
+            bar,
+            text="Salvar Caddyfile",
+            fg_color="#2e7d32",
+            hover_color="#1b5e20",
+            command=self.save_caddy,
+        ).pack(side="left", padx=(10, 6), pady=8)
+        ctk.CTkButton(
+            bar,
+            text="Recarregar Caddy",
+            fg_color="#ed6c02",
+            hover_color="#e65100",
+            command=self.reload_caddy_action,
+        ).pack(side="left", padx=6, pady=8)
         ctk.CTkButton(bar, text="Atualizar preview", command=self.refresh_caddy).pack(
             side="right", padx=10, pady=8
         )
+
+        self.caddy_status_label = ctk.CTkLabel(
+            parent, text="", anchor="w", justify="left"
+        )
+        self.caddy_status_label.pack(fill="x", padx=14, pady=(0, 4))
 
         self.caddy_box = ctk.CTkTextbox(parent, font=ctk.CTkFont(family="monospace"))
         self.caddy_box.pack(fill="both", expand=True, padx=10, pady=(0, 10))
@@ -322,6 +367,7 @@ class DocklineDesktop(ctk.CTk):
         self._busy = busy
         state = "disabled" if busy else "normal"
         self.btn_deploy.configure(state=state)
+        self.btn_deploy_ssh.configure(state=state)
         self.btn_rollback.configure(state=state)
         self.btn_down.configure(state=state)
         self.btn_prune.configure(state=state)
@@ -464,6 +510,37 @@ class DocklineDesktop(ctk.CTk):
             )
 
         self._run_action("Deploy", _task)
+
+    def start_deploy_ssh(self) -> None:
+        path = self._require_app()
+        if path is None:
+            return
+        target_spec = self.ssh_target_entry.get().strip()
+        raw_port = self.ssh_port_entry.get().strip()
+        if not target_spec:
+            messagebox.showwarning(
+                "Destino SSH", "Informe usuario@servidor ou host."
+            )
+            return
+        try:
+            ssh_port = int(raw_port) if raw_port else 22
+        except ValueError:
+            messagebox.showerror("Porta SSH inválida", "Informe um número entre 1 e 65535.")
+            return
+
+        def _task() -> str:
+            res = deploy_remote(
+                path,
+                target_spec=target_spec,
+                ssh_port=ssh_port,
+                on_progress=lambda msg: self.after(0, self._append_log, msg),
+            )
+            return (
+                f"Deploy remoto concluído: {res.container_name} "
+                f"({res.image_tag}) em {res.target} (porta {res.port})"
+            )
+
+        self._run_action(f"Deploy SSH ({target_spec})", _task)
 
     def start_rollback(self) -> None:
         path = self._require_app()
@@ -648,6 +725,55 @@ class DocklineDesktop(ctk.CTk):
         except (ValidationError, FileNotFoundError, TypeError, ValueError) as exc:
             content = f"Erro ao gerar Caddyfile: {exc}"
         self._set_textbox(self.caddy_box, content)
+
+    def save_caddy(self) -> None:
+        path = self._require_app()
+        if path is None:
+            return
+
+        def _worker() -> None:
+            try:
+                saved_path = write_app_caddyfile(path)
+            except (ValidationError, FileNotFoundError, TypeError, ValueError, OSError) as exc:
+                msg = f"Erro ao salvar Caddyfile: {exc}"
+                self.after(
+                    0,
+                    lambda m=msg: self.caddy_status_label.configure(text=m),
+                )
+                return
+            ok_msg = f"Caddyfile salvo em: {saved_path}"
+            self.after(
+                0,
+                lambda m=ok_msg: self.caddy_status_label.configure(text=m),
+            )
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def reload_caddy_action(self) -> None:
+        path = self._require_app()
+        if path is None:
+            return
+
+        def _worker() -> None:
+            try:
+                saved_path = write_app_caddyfile(path)
+            except (ValidationError, FileNotFoundError, TypeError, ValueError, OSError) as exc:
+                msg = f"Erro ao preparar Caddyfile: {exc}"
+                self.after(
+                    0,
+                    lambda m=msg: self.caddy_status_label.configure(text=m),
+                )
+                return
+            result = reload_caddy(saved_path)
+            prefix = "" if result.ok else ("Aviso: " if not result.available else "Erro: ")
+            text = f"{prefix}{result.message}"
+            self.after(0, lambda m=text: self.caddy_status_label.configure(text=m))
+            if not result.available:
+                self.after(0, messagebox.showwarning, "Caddy não encontrado", result.message)
+            elif not result.ok:
+                self.after(0, messagebox.showerror, "Falha ao recarregar Caddy", result.message)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def destroy(self) -> None:
         self._follow_stop.set()

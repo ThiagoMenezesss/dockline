@@ -1,4 +1,5 @@
 import json
+import subprocess
 import sys
 import urllib.error
 from pathlib import Path
@@ -422,3 +423,208 @@ def test_prune_old_images_protege_ativa_e_historico(tmp_path: Path) -> None:
     assert "minha-api:20260101000002" not in removed_calls
     assert "minha-api:20260101000001" not in removed_calls
     assert "outro-app:20250101000000" not in removed_calls
+
+
+def test_write_app_caddyfile(tmp_path: Path) -> None:
+    cfg = _write_config(tmp_path)
+
+    default_out = service.write_app_caddyfile(cfg)
+    assert default_out == tmp_path / ".dockline" / "Caddyfile"
+    assert "reverse_proxy 127.0.0.1:8000" in default_out.read_text(encoding="utf-8")
+
+    state = load_state(tmp_path, "minha-api")
+    state.record_deploy(
+        DeploymentRecord(
+            slot="green",
+            container_name="minha-api-green",
+            image_tag="minha-api:v2",
+            port=8091,
+            deployed_at=now_iso(),
+        )
+    )
+    save_state(tmp_path, state)
+
+    active_out = service.write_app_caddyfile(cfg)
+    assert "reverse_proxy 127.0.0.1:8091" in active_out.read_text(encoding="utf-8")
+
+    custom_path = tmp_path / "custom" / "Caddyfile"
+    custom_out = service.write_app_caddyfile(
+        cfg, output_path=custom_path, upstream_port=9999
+    )
+    assert custom_out == custom_path
+    assert "reverse_proxy 127.0.0.1:9999" in custom_out.read_text(encoding="utf-8")
+
+
+def test_reload_caddy_com_e_sem_binario(tmp_path: Path) -> None:
+    caddyfile = tmp_path / "Caddyfile"
+    caddyfile.write_text("api.exemplo.com {\n}\n", encoding="utf-8")
+
+    with patch.object(service.shutil, "which", return_value=None):
+        missing = service.reload_caddy(caddyfile)
+    assert missing.ok is False
+    assert missing.available is False
+    assert "caddy" in missing.message.lower()
+
+    ok_proc = subprocess.CompletedProcess(
+        args=["caddy", "reload"], returncode=0, stdout="", stderr=""
+    )
+    with (
+        patch.object(service.shutil, "which", return_value="/usr/bin/caddy"),
+        patch.object(service.subprocess, "run", return_value=ok_proc) as mock_run,
+    ):
+        ok_res = service.reload_caddy(caddyfile)
+    assert ok_res.ok is True
+    assert ok_res.available is True
+    mock_run.assert_called_once()
+    assert mock_run.call_args.args[0] == [
+        "/usr/bin/caddy",
+        "reload",
+        "--config",
+        str(caddyfile),
+    ]
+
+    fail_proc = subprocess.CompletedProcess(
+        args=["caddy", "reload"],
+        returncode=1,
+        stdout="",
+        stderr="admin endpoint unreachable",
+    )
+    with (
+        patch.object(service.shutil, "which", return_value="/usr/bin/caddy"),
+        patch.object(service.subprocess, "run", return_value=fail_proc),
+    ):
+        fail_res = service.reload_caddy(caddyfile)
+    assert fail_res.ok is False
+    assert fail_res.available is True
+    assert "admin endpoint unreachable" in fail_res.message
+
+    with (
+        patch.object(service.shutil, "which", return_value="/usr/bin/caddy"),
+        patch.object(
+            service.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(cmd="caddy", timeout=15),
+        ),
+    ):
+        timeout_res = service.reload_caddy(caddyfile)
+    assert timeout_res.ok is False
+    assert timeout_res.available is True
+    assert "timeout" in timeout_res.message.lower()
+
+
+def test_deploy_remote_parsing_sucesso_e_erro(tmp_path: Path) -> None:
+    cfg = _write_config(tmp_path)
+    progress: list[str] = []
+
+    with pytest.raises(service.DeployError, match="Destino SSH inválido"):
+        service.deploy_remote(cfg, "   ")
+    with pytest.raises(service.DeployError, match="Destino SSH inválido"):
+        service.deploy_remote(cfg, "@host")
+    with pytest.raises(service.DeployError, match="Destino SSH inválido"):
+        service.deploy_remote(cfg, "user@")
+    with pytest.raises(service.DeployError, match="Porta SSH inválida"):
+        service.deploy_remote(cfg, "ubuntu@10.0.0.1", ssh_port=70000)
+
+    ok_proc = subprocess.CompletedProcess(
+        args=["ssh"], returncode=0, stdout="cid123\n", stderr=""
+    )
+    with patch.object(service, "run_remote", return_value=ok_proc) as mock_ssh:
+        res = service.deploy_remote(
+            cfg,
+            "ubuntu@192.168.1.10",
+            ssh_port=2222,
+            remote_dir="/srv/app",
+            on_progress=progress.append,
+        )
+
+    assert res.target == "ubuntu@192.168.1.10:2222"
+    assert res.image_tag == "minha-api:v1"
+    assert res.container_name == "minha-api"
+    assert res.port == 8000
+    assert res.output == "cid123"
+    assert progress
+    target_arg, cmd_arg = mock_ssh.call_args.args
+    assert target_arg.user == "ubuntu"
+    assert target_arg.host == "192.168.1.10"
+    assert target_arg.port == 2222
+    assert cmd_arg.startswith("cd /srv/app && ")
+    assert "docker pull minha-api:v1" in cmd_arg
+
+    with patch.object(service, "run_remote", return_value=ok_proc) as mock_root:
+        service.deploy_remote(cfg, "192.168.1.20")
+    assert mock_root.call_args.args[0].user == "root"
+    assert mock_root.call_args.args[0].host == "192.168.1.20"
+
+    err = subprocess.CalledProcessError(
+        returncode=255, cmd=["ssh"], stderr="Connection refused"
+    )
+    with (
+        patch.object(service, "run_remote", side_effect=err),
+        pytest.raises(service.DeployError, match="Connection refused"),
+    ):
+        service.deploy_remote(cfg, "ubuntu@192.168.1.10")
+
+    with (
+        patch.object(service, "run_remote", side_effect=FileNotFoundError()),
+        pytest.raises(service.DeployError, match="ssh"),
+    ):
+        service.deploy_remote(cfg, "ubuntu@192.168.1.10")
+
+
+def test_cli_proxy(tmp_path: Path) -> None:
+    cfg = _write_config(tmp_path)
+
+    res_print = runner.invoke(app, ["proxy", str(cfg), "--print"])
+    assert res_print.exit_code == 0
+    assert "api.exemplo.com" in res_print.stdout
+    assert "reverse_proxy 127.0.0.1:8000" in res_print.stdout
+    assert not (tmp_path / ".dockline" / "Caddyfile").exists()
+
+    custom_out = tmp_path / "out" / "Caddyfile"
+    with patch.object(
+        service.shutil, "which", return_value=None
+    ):
+        res_save = runner.invoke(
+            app, ["proxy", str(cfg), "--output", str(custom_out), "--reload"]
+        )
+    assert res_save.exit_code == 0
+    assert custom_out.exists()
+    assert "Aviso:" in res_save.stdout
+
+    fail_res = service.CaddyReloadResult(
+        ok=False, available=True, message="Falha ao recarregar Caddy: erro"
+    )
+    with patch("dockline.cli.reload_caddy", return_value=fail_res):
+        res_fail = runner.invoke(app, ["proxy", str(cfg), "--reload"])
+    assert res_fail.exit_code == 1
+    assert "Falha ao recarregar Caddy" in res_fail.stdout
+
+
+def test_cli_deploy_ssh(tmp_path: Path) -> None:
+    cfg = _write_config(tmp_path)
+    remote_ok = service.RemoteDeployResult(
+        target="ubuntu@192.168.1.10:2222",
+        image_tag="minha-api:v1",
+        container_name="minha-api",
+        port=8000,
+    )
+
+    with patch("dockline.cli.deploy_remote", return_value=remote_ok) as mock_remote:
+        res_ok = runner.invoke(
+            app,
+            ["deploy", str(cfg), "--ssh", "ubuntu@192.168.1.10", "--ssh-port", "2222"],
+        )
+    assert res_ok.exit_code == 0
+    assert "Deploy remoto concluído" in res_ok.stdout
+    assert mock_remote.call_args.kwargs["target_spec"] == "ubuntu@192.168.1.10"
+    assert mock_remote.call_args.kwargs["ssh_port"] == 2222
+
+    with patch(
+        "dockline.cli.deploy_remote",
+        side_effect=service.DeployError("Connection refused"),
+    ):
+        res_err = runner.invoke(
+            app, ["deploy", str(cfg), "--ssh", "ubuntu@192.168.1.10"]
+        )
+    assert res_err.exit_code == 1
+    assert "Connection refused" in res_err.stdout

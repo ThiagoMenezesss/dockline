@@ -31,6 +31,7 @@ from dockline.core.service import (
     DeployError,
     add_secret,
     deploy_app,
+    deploy_remote,
     down_app,
     fetch_agent_metrics,
     fetch_container_logs,
@@ -39,9 +40,11 @@ from dockline.core.service import (
     list_secret_names,
     preview_caddyfile,
     prune_old_images,
+    reload_caddy,
     remove_secret,
     rollback_app,
     stream_container_logs,
+    write_app_caddyfile,
 )
 
 
@@ -118,13 +121,29 @@ class DocklineTUI(App[None]):
     .actions-row Button {
         margin-right: 1;
     }
-    #secret-form {
+    #secret-form, #ssh-form {
         height: auto;
         margin-top: 1;
     }
     #secret-form Input {
         width: 1fr;
         margin-right: 1;
+    }
+    #ssh-target {
+        width: 2fr;
+        margin-right: 1;
+    }
+    #ssh-port {
+        width: 12;
+        margin-right: 1;
+    }
+    #ssh-section-label {
+        margin-top: 1;
+        text-style: bold;
+    }
+    #caddy-status {
+        margin-top: 1;
+        height: auto;
     }
     #history-table, #secrets-table {
         height: 1fr;
@@ -168,16 +187,24 @@ class DocklineTUI(App[None]):
                 yield DataTable(id="history-table")
 
             with TabPane("Ações", id="tab-actions"):
-                with (
-                    Vertical(classes="section-box"),
-                    Horizontal(classes="actions-row"),
-                ):
-                    yield Button("Deploy (d)", id="btn-deploy", variant="success")
-                    yield Button("Rollback (r)", id="btn-rollback", variant="warning")
-                    yield Button("Down", id="btn-down", variant="error")
-                    yield Button(
-                        "Limpar imagens antigas", id="btn-prune", variant="default"
-                    )
+                with Vertical(classes="section-box"):
+                    with Horizontal(classes="actions-row"):
+                        yield Button("Deploy (d)", id="btn-deploy", variant="success")
+                        yield Button("Rollback (r)", id="btn-rollback", variant="warning")
+                        yield Button("Down", id="btn-down", variant="error")
+                        yield Button(
+                            "Limpar imagens antigas", id="btn-prune", variant="default"
+                        )
+                    yield Static("Deploy remoto (SSH)", id="ssh-section-label")
+                    with Horizontal(id="ssh-form"):
+                        yield Input(
+                            placeholder="usuario@servidor (ex.: ubuntu@192.168.1.10)",
+                            id="ssh-target",
+                        )
+                        yield Input(placeholder="Porta (22)", id="ssh-port")
+                        yield Button(
+                            "Deploy SSH", id="btn-deploy-ssh", variant="primary"
+                        )
                 yield RichLog(id="actions-log", wrap=True, markup=True)
 
             with TabPane("Logs", id="tab-logs"):
@@ -220,9 +247,17 @@ class DocklineTUI(App[None]):
                 TabPane("Caddyfile", id="tab-caddy"),
                 Vertical(classes="section-box"),
             ):
-                yield Button(
-                    "Atualizar preview", id="btn-refresh-caddy", variant="primary"
-                )
+                with Horizontal(classes="actions-row"):
+                    yield Button(
+                        "Atualizar preview", id="btn-refresh-caddy", variant="primary"
+                    )
+                    yield Button(
+                        "Salvar Caddyfile", id="btn-save-caddy", variant="success"
+                    )
+                    yield Button(
+                        "Recarregar Caddy", id="btn-reload-caddy", variant="warning"
+                    )
+                yield Static("", id="caddy-status")
                 yield Static("", id="caddy-preview")
         yield Footer()
 
@@ -274,7 +309,13 @@ class DocklineTUI(App[None]):
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
-        for btn_id in ("#btn-deploy", "#btn-rollback", "#btn-down", "#btn-prune"):
+        for btn_id in (
+            "#btn-deploy",
+            "#btn-deploy-ssh",
+            "#btn-rollback",
+            "#btn-down",
+            "#btn-prune",
+        ):
             self.query_one(btn_id, Button).disabled = busy
 
     def _has_app(self) -> bool:
@@ -444,6 +485,64 @@ class DocklineTUI(App[None]):
             return
         widget.update(content)
 
+    def _set_caddy_status(self, message: str) -> None:
+        self.query_one("#caddy-status", Static).update(message)
+
+    @work(thread=True)
+    def _save_caddy_worker(self) -> None:
+        path = self.config_path
+        if path is None:
+            self.call_from_thread(
+                self.notify, "Adicione ou selecione um app.yaml primeiro.", severity="warning"
+            )
+            return
+        try:
+            saved_path = write_app_caddyfile(path)
+        except (ValidationError, FileNotFoundError, TypeError, ValueError, OSError) as exc:
+            self.call_from_thread(
+                self._set_caddy_status, f"[red]Erro ao salvar Caddyfile:[/red] {exc}"
+            )
+            return
+        self.call_from_thread(
+            self._set_caddy_status, f"[green]Caddyfile salvo em:[/green] {saved_path}"
+        )
+        self.call_from_thread(self.notify, f"Caddyfile salvo: {saved_path.name}")
+
+    @work(thread=True)
+    def _reload_caddy_worker(self) -> None:
+        path = self.config_path
+        if path is None:
+            self.call_from_thread(
+                self.notify, "Adicione ou selecione um app.yaml primeiro.", severity="warning"
+            )
+            return
+        try:
+            saved_path = write_app_caddyfile(path)
+        except (ValidationError, FileNotFoundError, TypeError, ValueError, OSError) as exc:
+            self.call_from_thread(
+                self._set_caddy_status, f"[red]Erro ao preparar Caddyfile:[/red] {exc}"
+            )
+            return
+
+        result = reload_caddy(saved_path)
+        if result.ok:
+            self.call_from_thread(
+                self._set_caddy_status, f"[green]{result.message}[/green]"
+            )
+            self.call_from_thread(self.notify, "Caddy recarregado com sucesso.")
+        elif not result.available:
+            self.call_from_thread(
+                self._set_caddy_status, f"[yellow]Aviso:[/yellow] {result.message}"
+            )
+            self.call_from_thread(
+                self.notify, result.message, severity="warning"
+            )
+        else:
+            self.call_from_thread(
+                self._set_caddy_status, f"[red]{result.message}[/red]"
+            )
+            self.call_from_thread(self.notify, result.message, severity="error")
+
     @work(thread=True)
     def _refresh_logs(self) -> None:
         path = self.config_path
@@ -567,6 +666,54 @@ class DocklineTUI(App[None]):
             )
             self._refresh_status()
             self.call_from_thread(self._refresh_caddy)
+        finally:
+            self.call_from_thread(self._set_busy, False)
+
+    def _start_deploy_ssh(self) -> None:
+        if self._busy or not self._has_app():
+            return
+        target_spec = self.query_one("#ssh-target", Input).value.strip()
+        raw_port = self.query_one("#ssh-port", Input).value.strip()
+        if not target_spec:
+            self.notify("Informe usuario@servidor ou host.", severity="warning")
+            return
+        try:
+            ssh_port = int(raw_port) if raw_port else 22
+        except ValueError:
+            self.notify("Porta SSH inválida.", severity="error")
+            return
+        self._run_deploy_ssh(target_spec, ssh_port)
+
+    @work(thread=True)
+    def _run_deploy_ssh(self, target_spec: str, ssh_port: int) -> None:
+        path = self.config_path
+        if path is None:
+            return
+        self.call_from_thread(self._set_busy, True)
+        self.call_from_thread(
+            self._log, f"[bold cyan]Iniciando deploy SSH em {target_spec}...[/bold cyan]"
+        )
+        try:
+            res = deploy_remote(
+                path,
+                target_spec=target_spec,
+                ssh_port=ssh_port,
+                on_progress=lambda msg: self.call_from_thread(self._log, msg),
+            )
+        except (
+            DeployError,
+            ValidationError,
+            FileNotFoundError,
+            TypeError,
+            ValueError,
+        ) as exc:
+            self.call_from_thread(self._log, f"[red]Erro no deploy SSH:[/red] {exc}")
+        else:
+            self.call_from_thread(
+                self._log,
+                f"[green]Deploy remoto concluído:[/green] {res.container_name} "
+                f"({res.image_tag}) em {res.target} (porta {res.port})",
+            )
         finally:
             self.call_from_thread(self._set_busy, False)
 
@@ -708,6 +855,7 @@ class DocklineTUI(App[None]):
             "btn-app-rm": self._remove_current_app,
             "btn-refresh-status": self._refresh_status,
             "btn-deploy": self.action_deploy,
+            "btn-deploy-ssh": self._start_deploy_ssh,
             "btn-rollback": self.action_rollback,
             "btn-down": self._confirm_down,
             "btn-prune": self._confirm_prune,
@@ -718,6 +866,8 @@ class DocklineTUI(App[None]):
             "btn-secret-rm": self._remove_selected_secret,
             "btn-refresh-metrics": self._refresh_metrics,
             "btn-refresh-caddy": self._refresh_caddy,
+            "btn-save-caddy": self._save_caddy_worker,
+            "btn-reload-caddy": self._reload_caddy_worker,
         }
         handler = handlers.get(event.button.id or "")
         if handler is not None:

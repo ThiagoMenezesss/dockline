@@ -14,15 +14,19 @@ from dockline.core.service import (
     DeployError,
     add_secret,
     deploy_app,
+    deploy_remote,
     down_app,
     fetch_container_logs,
     get_status,
     list_secret_names,
     load_app_config,
+    preview_caddyfile,
     prune_old_images,
+    reload_caddy,
     remove_secret,
     rollback_app,
     stream_container_logs,
+    write_app_caddyfile,
 )
 
 app = typer.Typer(no_args_is_help=True)
@@ -148,7 +152,39 @@ def validate(
 @app.command()
 def deploy(
     path: Annotated[Path, typer.Argument()] = Path("app.yaml"),
+    ssh: Annotated[
+        str | None,
+        typer.Option("--ssh", help="Destino SSH (ex.: ubuntu@192.168.1.10)."),
+    ] = None,
+    ssh_port: Annotated[
+        int,
+        typer.Option("--ssh-port", min=1, max=65535, help="Porta SSH."),
+    ] = 22,
 ) -> None:
+    if ssh is not None:
+        try:
+            remote_res = deploy_remote(
+                path,
+                target_spec=ssh,
+                ssh_port=ssh_port,
+                on_progress=_print_progress,
+            )
+        except ValidationError as exc:
+            _print_validation_error(path, exc)
+            raise typer.Exit(code=1) from exc
+        except (FileNotFoundError, TypeError, ValueError) as exc:
+            console.print(f"[red]Erro:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
+        except DeployError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(code=1) from exc
+
+        console.print(
+            f"[green]Deploy remoto concluído:[/green] {remote_res.container_name} "
+            f"({remote_res.image_tag}) em {remote_res.target} (porta {remote_res.port})"
+        )
+        return
+
     try:
         record = deploy_app(path, on_progress=_print_progress)
     except ValidationError as exc:
@@ -291,6 +327,49 @@ def logs(
 
     for line in result.lines:
         console.print(line, markup=False)
+
+
+@app.command()
+def proxy(
+    path: Annotated[Path, typer.Argument()] = Path("app.yaml"),
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", "-o", help="Caminho de saída do Caddyfile."),
+    ] = None,
+    print_output: Annotated[
+        bool,
+        typer.Option("--print", help="Exibe o conteúdo do Caddyfile."),
+    ] = False,
+    reload: Annotated[
+        bool,
+        typer.Option("--reload", help="Recarrega o Caddy após salvar o arquivo."),
+    ] = False,
+) -> None:
+    try:
+        if print_output and output is None and not reload:
+            console.print(preview_caddyfile(path), markup=False, end="")
+            return
+        saved_path = write_app_caddyfile(path, output_path=output)
+        if print_output:
+            console.print(preview_caddyfile(path), markup=False, end="")
+    except ValidationError as exc:
+        _print_validation_error(path, exc)
+        raise typer.Exit(code=1) from exc
+    except (FileNotFoundError, TypeError, ValueError) as exc:
+        console.print(f"[red]Erro:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(f"[green]Caddyfile salvo em:[/green] {saved_path}")
+
+    if reload:
+        result = reload_caddy(saved_path)
+        if result.ok:
+            console.print(f"[green]{result.message}[/green]")
+        elif not result.available:
+            console.print(f"[yellow]Aviso:[/yellow] {result.message}")
+        else:
+            console.print(f"[red]{result.message}[/red]")
+            raise typer.Exit(code=1)
 
 
 @app.command()
