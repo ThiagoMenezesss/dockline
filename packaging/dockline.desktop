@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Dockline
+Comment=Orquestrador self-hosted de deploys zero-downtime e observabilidade
+Exec=/usr/bin/dockline-desktop
+Terminal=false
+Categories=Development;Utility;
